@@ -20,6 +20,12 @@ cp "$static"/*.js "$static"/*.css "$out/"
 # fetches the matching wasm. Filenames stay stable (no 404s for cached boot.js).
 ver=$(sha256sum "$out/rmt-web.wasm" | cut -c1-12)
 sed -i "s|rmt-web\.wasm|rmt-web.wasm?v=$ver|g" "$out/boot.js"
+# Version every ES-module import too (e.g. "./session.js" -> "./session.js?v=…"):
+# the <script> tags bust boot.js/wasm_exec.js, but the module graph they pull in
+# needs its own ?v= or a cached session.js/app.js masks a JS change.
+for f in "$out"/*.js; do
+  sed -i -E "s@\"(\./[A-Za-z0-9_-]+\.js)\"@\"\1?v=$ver\"@g; s@'(\./[A-Za-z0-9_-]+\.js)'@'\1?v=$ver'@g" "$f"
+done
 
 # Same page as the app, with a CSP for WebAssembly + Tailscale (control and
 # DERP relays over HTTPS/WSS), booting the WASM node before the UI.

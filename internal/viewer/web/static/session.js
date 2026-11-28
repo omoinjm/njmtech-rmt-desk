@@ -12,7 +12,19 @@ let ws = null;
 let display = 0;
 let viewOnly = false;
 let currentHost = null;
-let creds = { password: "", totp: "" }; // memory only, per host
+// Credentials are kept per host, in memory only (never written to disk), so
+// reconnecting during a session doesn't ask the host user to approve again.
+// Hosts we've signed into with a password are remembered (name only, in
+// localStorage) so the next connect collects the password up front instead of
+// provoking an approval prompt.
+const credsByHost = new Map(); // host -> { password, totp }
+function pwHosts() { return store.get("rmt.pwHosts", []); }
+function usesPassword(host) { return pwHosts().includes(host); }
+function markPwHost(host) {
+  const s = pwHosts();
+  if (!s.includes(host)) { s.push(host); store.set("rmt.pwHosts", s.slice(-50)); }
+}
+function unmarkPwHost(host) { store.set("rmt.pwHosts", pwHosts().filter((h) => h !== host)); }
 let sid = null;
 let granted = [];
 let connectedOnce = false;  // this attempt reached "hello"
@@ -63,7 +75,6 @@ function videoReq() {
 
 // ---------- connect ----------
 export async function connect(host) {
-  if (host !== currentHost) creds = { password: "", totp: "" };
   currentHost = host;
   wantOpen = true;
   $("auth").hidden = true;
@@ -71,11 +82,23 @@ export async function connect(host) {
   $("title").textContent = host;
   status("");
   dot("warn");
+  if (ws) { const old = ws; ws = null; old.close(); }
+
+  const creds = credsByHost.get(host) || null;
+  // A host we've used a password with before: collect it up front and send it
+  // on the first handshake, so the host admits us on the password alone
+  // instead of prompting someone there to approve. (Not for a brand-new host —
+  // it may simply want an approval click, so stay optimistic there.)
+  if (!creds && usesPassword(host)) {
+    overlay(null);
+    showAuth(`Enter the password for ${host}.`);
+    return;
+  }
+
   overlay(`Connecting to ${host}…`);
   viewOnly = false;
   connectedOnce = false;
   quietClose = false;
-  if (ws) { const old = ws; ws = null; old.close(); }
 
   let sock;
   try {
@@ -87,8 +110,8 @@ export async function connect(host) {
   ws = sock;
   sock.binaryType = "arraybuffer";
   sock.onopen = () => {
-    sock.send(JSON.stringify({ type: "connect", data: creds }));
-    creds.totp = ""; // one-time code: never reuse
+    sock.send(JSON.stringify({ type: "connect", data: creds || { password: "", totp: "" } }));
+    if (creds) creds.totp = ""; // one-time code: never reuse; keep the password
   };
   sock.onmessage = (ev) => {
     if (ws !== sock) return; // stale socket from a previous attempt
@@ -127,6 +150,9 @@ function onMessage(m) {
     case "hello":
       connectedOnce = true;
       autoRetried = false;
+      // We got in with a password: remember this host prefers that route, so
+      // next time we ask up front rather than triggering an approval prompt.
+      if (credsByHost.get(currentHost)?.password) markPwHost(currentHost);
       sid = m.data.sid;
       granted = m.data.granted || [];
       // The web viewer has no file transfer or clipboard sync yet.
@@ -156,11 +182,15 @@ function onMessage(m) {
       break;
     }
     case "status":
-      // The host is admitting us. Without a password that means asking the
-      // person there; offer the password route instead (hosts set to
-      // "Either" accept a password straight away).
-      overlay(`Connecting to ${currentHost}… If that computer asks for approval, someone there needs to click Allow.`,
-        { password: true });
+      // The host is admitting us. If we sent a password it will admit us on
+      // that alone; otherwise it's asking the person there, so offer the
+      // password route instead (hosts set to "Either" accept one straight away).
+      if (credsByHost.get(currentHost)?.password) {
+        overlay(`Connecting to ${currentHost}…`);
+      } else {
+        overlay(`Connecting to ${currentHost}… If that computer asks for approval, someone there needs to click Allow.`,
+          { password: true });
+      }
       break;
     case "clipboard":
       if (m.error) toast(m.error, "error");
@@ -197,10 +227,12 @@ function showAuth(message) {
 }
 $("auth").onsubmit = (e) => {
   e.preventDefault();
-  creds = { password: $("auth-pw").value, totp: $("auth-totp").value.trim() };
+  credsByHost.set(currentHost, { password: $("auth-pw").value, totp: $("auth-totp").value.trim() });
   connect(currentHost);
 };
-$("auth-ask").onclick = () => { creds = { password: "", totp: "" }; connect(currentHost); };
+// "Ask someone there instead": drop the password route for this host and fall
+// back to an approval prompt.
+$("auth-ask").onclick = () => { credsByHost.delete(currentHost); unmarkPwHost(currentHost); connect(currentHost); };
 
 $("overlay-retry").onclick = () => { autoRetried = false; connect(currentHost); };
 $("overlay-pw").onclick = () => {
@@ -222,7 +254,8 @@ export function leave() {
   $("files-btn").classList.remove("on");
   $("transfers").textContent = "";
   transfers.clear();
-  creds = { password: "", totp: "" };
+  // Keep the per-host password in memory for this session so reconnecting
+  // doesn't re-prompt; it is never written to disk and is gone on reload.
   $("auth").hidden = true;
   overlay(null);
   releaseAll();
