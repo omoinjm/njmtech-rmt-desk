@@ -18,13 +18,16 @@ let currentHost = null;
 // localStorage) so the next connect collects the password up front instead of
 // provoking an approval prompt.
 const credsByHost = new Map(); // host -> { password, totp }
-function pwHosts() { return store.get("rmt.pwHosts", []); }
-function usesPassword(host) { return pwHosts().includes(host); }
-function markPwHost(host) {
-  const s = pwHosts();
-  if (!s.includes(host)) { s.push(host); store.set("rmt.pwHosts", s.slice(-50)); }
+// Password first by default. Hosts where the user chose "ask someone there
+// instead" are remembered (name only, in localStorage) so those connect via an
+// approval prompt rather than a password.
+function askHosts() { return store.get("rmt.askHosts", []); }
+function prefersApproval(host) { return askHosts().includes(host); }
+function markAskHost(host) {
+  const s = askHosts();
+  if (!s.includes(host)) { s.push(host); store.set("rmt.askHosts", s.slice(-50)); }
 }
-function unmarkPwHost(host) { store.set("rmt.pwHosts", pwHosts().filter((h) => h !== host)); }
+function unmarkAskHost(host) { store.set("rmt.askHosts", askHosts().filter((h) => h !== host)); }
 let sid = null;
 let granted = [];
 let connectedOnce = false;  // this attempt reached "hello"
@@ -85,11 +88,11 @@ export async function connect(host) {
   if (ws) { const old = ws; ws = null; old.close(); }
 
   const creds = credsByHost.get(host) || null;
-  // A host we've used a password with before: collect it up front and send it
-  // on the first handshake, so the host admits us on the password alone
-  // instead of prompting someone there to approve. (Not for a brand-new host —
-  // it may simply want an approval click, so stay optimistic there.)
-  if (!creds && usesPassword(host)) {
+  // Password first by default: collect it up front and send it on the first
+  // handshake, so the host admits us on the password alone with no prompt.
+  // Hosts the user switched to "ask someone there instead" skip this and go
+  // straight to an approval prompt.
+  if (!creds && !prefersApproval(host)) {
     overlay(null);
     showAuth(`Enter the password for ${host}.`);
     return;
@@ -150,9 +153,6 @@ function onMessage(m) {
     case "hello":
       connectedOnce = true;
       autoRetried = false;
-      // We got in with a password: remember this host prefers that route, so
-      // next time we ask up front rather than triggering an approval prompt.
-      if (credsByHost.get(currentHost)?.password) markPwHost(currentHost);
       sid = m.data.sid;
       granted = m.data.granted || [];
       // The web viewer has no file transfer or clipboard sync yet.
@@ -228,11 +228,12 @@ function showAuth(message) {
 $("auth").onsubmit = (e) => {
   e.preventDefault();
   credsByHost.set(currentHost, { password: $("auth-pw").value, totp: $("auth-totp").value.trim() });
+  unmarkAskHost(currentHost); // chose the password route
   connect(currentHost);
 };
-// "Ask someone there instead": drop the password route for this host and fall
-// back to an approval prompt.
-$("auth-ask").onclick = () => { credsByHost.delete(currentHost); unmarkPwHost(currentHost); connect(currentHost); };
+// "Ask someone there instead": switch this host to an approval prompt instead
+// of a password, now and on later connects.
+$("auth-ask").onclick = () => { markAskHost(currentHost); credsByHost.delete(currentHost); connect(currentHost); };
 
 $("overlay-retry").onclick = () => { autoRetried = false; connect(currentHost); };
 $("overlay-pw").onclick = () => {
