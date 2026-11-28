@@ -123,6 +123,16 @@ func newNode() (*node, error) {
 		}
 		return c, nil
 	}
+	// The session only dials TCP, but tsdial requires both netstack dialers
+	// to be set whenever UseNetstackForIP is used, or UserDial fails with
+	// "Dialer not initialized correctly".
+	dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		c, err := ns.DialContextUDP(ctx, dst)
+		if err != nil {
+			return nil, err // not a typed nil
+		}
+		return c, nil
+	}
 	sys.NetstackRouter.Set(true)
 	sys.Tun.Get().Start()
 
