@@ -227,7 +227,15 @@ function showAuth(message) {
 }
 $("auth").onsubmit = (e) => {
   e.preventDefault();
-  credsByHost.set(currentHost, { password: $("auth-pw").value, totp: $("auth-totp").value.trim() });
+  const pw = $("auth-pw").value;
+  if (!pw) {
+    // The code is a second factor on top of the password, never a sign-in on
+    // its own: an empty password just drops to the approval prompt.
+    $("auth-msg").textContent = "Enter the password. The authenticator code is an extra step on top of it, not a sign-in on its own.";
+    $("auth-pw").focus();
+    return;
+  }
+  credsByHost.set(currentHost, { password: pw, totp: $("auth-totp").value.trim() });
   unmarkAskHost(currentHost); // chose the password route
   connect(currentHost);
 };
