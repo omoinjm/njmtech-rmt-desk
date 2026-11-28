@@ -60,6 +60,45 @@ export function enterHome() {
     refreshDevice();
     clearInterval(deviceTimer);
     deviceTimer = setInterval(() => { if (!$("home").hidden) refreshDevice(); }, 3000);
+    initUpdates();
+  }
+}
+
+// ---------- updates (app only) ----------
+let updatesInit = false;
+let updateURL = null;
+function initUpdates() {
+  if (updatesInit) return;
+  updatesInit = true;
+  $("home-foot").hidden = false;
+  $("app-version").textContent = info.version ? `rmt-desk ${info.version}` : "rmt-desk";
+  $("update-check").onclick = () => checkUpdate(false);
+  $("update-get").onclick = () => { if (updateURL) api.openURL(updateURL).catch(() => {}); };
+  checkUpdate(true); // quiet check when the window opens
+}
+async function checkUpdate(quiet) {
+  const btn = $("update-check"), get = $("update-get"), msg = $("update-msg");
+  btn.disabled = true;
+  if (!quiet) msg.textContent = "Checking…";
+  try {
+    const u = await api.checkUpdate();
+    updateURL = u.url;
+    if (u.available) {
+      get.textContent = `Download ${u.latest}`;
+      get.hidden = false;
+      btn.hidden = true;
+      msg.textContent = `Update available — you have ${u.current}.`;
+    } else {
+      get.hidden = true;
+      btn.hidden = false;
+      msg.textContent = quiet ? "" : "You’re on the latest version.";
+    }
+  } catch (e) {
+    get.hidden = true;
+    btn.hidden = false;
+    msg.textContent = quiet ? "" : "Couldn’t check: " + errText(e);
+  } finally {
+    btn.disabled = false;
   }
 }
 

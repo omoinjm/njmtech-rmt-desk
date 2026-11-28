@@ -95,6 +95,7 @@ const app = isApp && {
   openURL: (u) => G.OpenURL(u),
   copyText: (s) => G.CopyText(s),
   confirm: (title, msg) => G.Confirm(title, msg),
+  checkUpdate: () => G.CheckUpdate(),
   on: (ev, cb) => window.runtime.EventsOn(ev, cb),
   // This device / host setup
   hostStatus: () => G.HostStatus(),
