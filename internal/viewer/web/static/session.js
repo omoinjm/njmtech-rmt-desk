@@ -70,16 +70,126 @@ let currentCodec = "tiles";
 })();
 
 function codecs() {
-  return h264Supported && $("codec").value === "auto" ? ["h264", "tiles"] : ["tiles"];
+  const v = $("codec").value;
+  if (v === "crisp") return ["crisp", "tiles"];
+  if (v === "auto" && h264Supported) return ["h264", "crisp", "tiles"];
+  if (v === "auto") return ["crisp", "tiles"];
+  return ["tiles"];
 }
 function videoReq() {
   send("video", { display, fps: +$("fps").value, quality: +$("quality").value, codecs: codecs() });
+}
+
+// ---------- per-host preferences & scaling ----------
+const DEFAULT_PREFS = { codec: "crisp", quality: "90", fps: "30", scale: "fit", modmap: "native", clip: true, autohide: true, scrollFast: false };
+function prefsKey(host) { return "rmt.prefs." + (host || ""); }
+function loadPrefs(host) {
+  const p = { ...DEFAULT_PREFS, ...store.get(prefsKey(host), {}) };
+  $("codec").value = p.codec;
+  $("quality").value = p.quality;
+  $("fps").value = p.fps;
+  $("scale").value = p.scale;
+  $("modmap").value = p.modmap;
+  $("clip").classList.toggle("on", !!p.clip);
+  $("autohide-bar").checked = !!p.autohide;
+  $("scroll-fast").checked = !!p.scrollFast;
+  $("session").classList.toggle("autohide", !!p.autohide);
+  applyScale();
+}
+function savePrefs() {
+  if (!currentHost) return;
+  store.set(prefsKey(currentHost), {
+    codec: $("codec").value,
+    quality: $("quality").value,
+    fps: $("fps").value,
+    scale: $("scale").value,
+    modmap: $("modmap").value,
+    clip: $("clip").classList.contains("on"),
+    autohide: $("autohide-bar").checked,
+    scrollFast: $("scroll-fast").checked,
+  });
+}
+
+function applyScale() {
+  const mode = $("scale").value;
+  const stage = $("stage");
+  stage.classList.toggle("fit", mode === "fit");
+  stage.classList.toggle("crisp", mode === "hidpi" || mode === "raw");
+  if (mode === "fit" || !canvas.width || !canvas.height) {
+    canvas.style.width = "";
+    canvas.style.height = "";
+    return;
+  }
+  const dpr = mode === "hidpi" ? (window.devicePixelRatio || 1) : 1;
+  canvas.style.width = Math.round(canvas.width / dpr) + "px";
+  canvas.style.height = Math.round(canvas.height / dpr) + "px";
+}
+window.addEventListener("resize", applyScale);
+
+// ---------- browser-mode clipboard sync (rmt-web) ----------
+let lastClipText = "";
+let pendingRemoteClip = null;
+let clipPollTimer = null;
+
+async function writeBrowserClipboard(text) {
+  lastClipText = text;
+  if (!navigator.clipboard?.writeText) { pendingRemoteClip = text; return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    pendingRemoteClip = null;
+  } catch {
+    pendingRemoteClip = text;
+  }
+}
+
+async function flushPendingClipboard() {
+  if (pendingRemoteClip == null || !navigator.clipboard?.writeText) return;
+  const text = pendingRemoteClip;
+  try {
+    await navigator.clipboard.writeText(text);
+    pendingRemoteClip = null;
+  } catch { /* retry on next user gesture */ }
+}
+
+async function syncBrowserClipboard() {
+  if (!isWeb || !$("clip").classList.contains("on") || !granted.includes("clipboard")) return;
+  await flushPendingClipboard();
+  if (!navigator.clipboard?.readText || !document.hasFocus()) return;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text && text !== lastClipText) {
+      lastClipText = text;
+      send("clipboard-set", { text });
+    }
+  } catch { /* permission denied or unsupported without gesture */ }
+}
+
+function startBrowserClipboardPoll() {
+  stopBrowserClipboardPoll();
+  if (!isWeb) return;
+  clipPollTimer = setInterval(async () => {
+    if ($("session").hidden || !$("clip").classList.contains("on") || !document.hasFocus()) return;
+    try {
+      if (navigator.permissions?.query) {
+        const perm = await navigator.permissions.query({ name: "clipboard-read" });
+        if (perm.state !== "granted") return;
+      }
+      await syncBrowserClipboard();
+    } catch { /* ignore */ }
+  }, 400);
+}
+
+function stopBrowserClipboardPoll() {
+  if (clipPollTimer) { clearInterval(clipPollTimer); clipPollTimer = null; }
+  pendingRemoteClip = null;
+  lastClipText = "";
 }
 
 // ---------- connect ----------
 export async function connect(host) {
   currentHost = host;
   wantOpen = true;
+  loadPrefs(host);
   $("auth").hidden = true;
   show("session");
   $("title").textContent = host;
@@ -155,10 +265,13 @@ function onMessage(m) {
       autoRetried = false;
       sid = m.data.sid;
       granted = m.data.granted || [];
-      // The web viewer has no file transfer or clipboard sync yet.
       $("files-btn").hidden = !granted.includes("files") || !sid;
-      $("clip").hidden = !granted.includes("clipboard") || isWeb;
-      if (!$("clip").classList.contains("on")) send("clipboard", { enabled: false });
+      $("clip").hidden = !granted.includes("clipboard");
+      if (granted.includes("clipboard")) {
+        const clipOn = $("clip").classList.contains("on");
+        send("clipboard", { enabled: clipOn });
+        if (isWeb && clipOn) startBrowserClipboardPoll();
+      }
       status(`${{ windows: "Windows", darwin: "macOS", linux: "Linux" }[m.data.os] || m.data.os} · you are ${m.data.identity}`);
       dot("on");
       overlay(null);
@@ -181,6 +294,14 @@ function onMessage(m) {
       }
       break;
     }
+    case "cursor":
+      if (m.data?.png) {
+        canvas.style.cursor = `url("data:image/png;base64,${m.data.png}") ${m.data.xhot || 0} ${m.data.yhot || 0}, default`;
+      }
+      break;
+    case "pong":
+      if (typeof m.data === "number") stats.rtt = Math.max(0, Math.round(performance.now() - m.data));
+      break;
     case "status":
       // The host is admitting us. If we sent a password it will admit us on
       // that alone; otherwise it's asking the person there, so offer the
@@ -194,6 +315,9 @@ function onMessage(m) {
       break;
     case "clipboard":
       if (m.error) toast(m.error, "error");
+      else if (typeof m.data?.text === "string" && isWeb && $("clip").classList.contains("on")) {
+        writeBrowserClipboard(m.data.text);
+      }
       break;
     case "view-only":
       viewOnly = true;
@@ -257,8 +381,15 @@ $("overlay-cancel").onclick = () => leave();
 export function leave() {
   wantOpen = false;
   closeDecoder();
+  stopBrowserClipboardPoll();
+  unlockKeyboard();
   currentCodec = "tiles";
   sid = null;
+  stats.rtt = null;
+  canvas.style.cursor = "";
+  $("keys-menu").hidden = true;
+  $("bar").classList.remove("menu-open");
+  $("clip-modal").hidden = true;
   $("files").hidden = true;
   $("files-btn").classList.remove("on");
   $("transfers").textContent = "";
@@ -276,31 +407,110 @@ $("disconnect").onclick = leave;
 
 // ---------- toolbar ----------
 $("display").onchange = (e) => { display = +e.target.value; videoReq(); };
-$("quality").onchange = videoReq;
-$("fps").onchange = videoReq;
-$("codec").onchange = videoReq;
-$("fit").onclick = (e) => {
-  const on = $("stage").classList.toggle("fit");
-  e.currentTarget.classList.toggle("on", on);
+$("quality").onchange = () => { savePrefs(); videoReq(); };
+$("fps").onchange = () => { savePrefs(); videoReq(); };
+$("codec").onchange = () => { savePrefs(); videoReq(); };
+$("scale").onchange = () => { savePrefs(); applyScale(); canvas.focus(); };
+$("modmap").onchange = () => { releaseAll(); savePrefs(); canvas.focus(); };
+$("autohide-bar").onchange = () => {
+  $("session").classList.toggle("autohide", $("autohide-bar").checked);
+  savePrefs();
 };
+$("scroll-fast").onchange = () => { savePrefs(); };
 $("clip").onclick = (e) => {
   const on = e.currentTarget.classList.toggle("on");
+  savePrefs();
   send("clipboard", { enabled: on });
+  if (isWeb) {
+    if (on) startBrowserClipboardPoll();
+    else stopBrowserClipboardPoll();
+  }
   toast(on ? "Clipboard sync on" : "Clipboard sync off");
 };
 $("full").onclick = () => api.toggleFullscreen().catch(() => {});
 $("stats-btn").onclick = (e) => {
   const on = e.currentTarget.classList.toggle("on");
   $("stats").hidden = !on;
+  if (on && ws) send("ping", performance.now());
 };
 
+// ---------- quick shortcuts & manual clipboard modal ----------
+function toggleKeysMenu(force) {
+  const m = $("keys-menu");
+  const open = force !== undefined ? force : m.hidden;
+  m.hidden = !open;
+  $("bar").classList.toggle("menu-open", open);
+}
+$("keys-btn").onclick = (e) => { e.stopPropagation(); toggleKeysMenu(); };
+document.addEventListener("click", (e) => {
+  if (!$("keys-menu").hidden && !$("keys-wrap").contains(e.target)) toggleKeysMenu(false);
+});
+for (const btn of $("keys-menu").querySelectorAll("button[data-combo]")) {
+  btn.onclick = () => {
+    const codes = btn.dataset.combo.split("+");
+    for (const c of codes) input({ t: "keydown", code: c });
+    for (let i = codes.length - 1; i >= 0; i--) input({ t: "keyup", code: codes[i] });
+    toggleKeysMenu(false);
+    canvas.focus();
+  };
+}
+$("clip-push").onclick = async () => {
+  toggleKeysMenu(false);
+  if (navigator.clipboard?.readText) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        lastClipText = text;
+        send("clipboard-set", { text });
+        toast("Clipboard sent to host");
+        canvas.focus();
+        return;
+      }
+    } catch { /* fall through to modal */ }
+  }
+  $("clip-text").value = "";
+  $("clip-modal").hidden = false;
+  $("clip-text").focus();
+};
+$("clip-modal").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("clip-text").value;
+  $("clip-modal").hidden = true;
+  if (text) {
+    lastClipText = text;
+    send("clipboard-set", { text });
+    toast("Clipboard sent to host");
+  }
+  canvas.focus();
+};
+$("clip-cancel").onclick = () => { $("clip-modal").hidden = true; canvas.focus(); };
+
+// ---------- fullscreen keyboard lock ----------
+function lockKeyboard() {
+  navigator.keyboard?.lock?.([
+    "Escape", "KeyW", "KeyT", "KeyN", "KeyR", "KeyL",
+    "Tab", "AltLeft", "AltRight", "MetaLeft", "MetaRight",
+  ]).catch(() => {});
+}
+function unlockKeyboard() {
+  try { navigator.keyboard?.unlock?.(); } catch { /* ignore */ }
+}
+document.addEventListener("fullscreenchange", () => {
+  const fs = !!document.fullscreenElement;
+  $("session").classList.toggle("is-fullscreen", fs);
+  if (fs) lockKeyboard(); else unlockKeyboard();
+});
+
 // ---------- stats ----------
-const stats = { frames: 0, bytes: 0 };
+const stats = { frames: 0, bytes: 0, rtt: null };
 setInterval(() => {
   if (!$("stats").hidden) {
+    const codecName = { h264: "H.264", crisp: "Crisp PNG", tiles: "JPEG tiles" }[currentCodec] || currentCodec;
+    const rttLine = stats.rtt != null ? `  RTT ${stats.rtt} ms` : "";
     $("stats").textContent =
-      `${canvas.width}×${canvas.height}  ${currentCodec === "h264" ? "H.264" : "JPEG tiles"}\n` +
-      `${stats.frames} fps  ${(stats.bytes * 8 / 1e6).toFixed(2)} Mbit/s`;
+      `${canvas.width}×${canvas.height}  ${codecName}\n` +
+      `${stats.frames} fps  ${(stats.bytes * 8 / 1e6).toFixed(2)} Mbit/s${rttLine}`;
+    if (ws && ws.readyState === WebSocket.OPEN) send("ping", performance.now());
   }
   stats.frames = 0;
   stats.bytes = 0;
@@ -411,7 +621,7 @@ let needKeyframe = false;
 function enqueueFrame(buf) {
   // Drop frames if decoding falls behind (bounded latency); a dropped delta
   // frame could leave stale tiles, so ask for a full frame afterwards.
-  if (pending > 3) { needKeyframe = true; return; }
+  if (pending > 8) { needKeyframe = true; return; }
   pending++;
   chain = chain.then(() => drawFrame(buf)).catch(() => {}).finally(() => {
     pending--;
@@ -422,13 +632,18 @@ function enqueueFrame(buf) {
 async function drawFrame(buf) {
   const v = new DataView(buf);
   const w = v.getUint16(0), h = v.getUint16(2), n = v.getUint16(4);
-  if (w !== canvas.width || h !== canvas.height) { canvas.width = w; canvas.height = h; }
+  if (w !== canvas.width || h !== canvas.height) {
+    canvas.width = w; canvas.height = h;
+    applyScale();
+  }
   let off = 6;
   const jobs = [];
   for (let i = 0; i < n; i++) {
     const x = v.getUint16(off), y = v.getUint16(off + 2);
     const len = v.getUint32(off + 8);
-    const blob = new Blob([new Uint8Array(buf, off + 12, len)], { type: "image/jpeg" });
+    const slice = new Uint8Array(buf, off + 12, len);
+    const mime = slice[0] === 0x89 ? "image/png" : "image/jpeg";
+    const blob = new Blob([slice], { type: mime });
     off += 12 + len;
     jobs.push(createImageBitmap(blob).then((bmp) => ({ x, y, bmp })));
   }
@@ -450,6 +665,7 @@ function setupDecoder() {
       if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
         canvas.width = frame.displayWidth;
         canvas.height = frame.displayHeight;
+        applyScale();
       }
       ctx2d.drawImage(frame, 0, 0);
       frame.close();
@@ -512,6 +728,7 @@ canvas.addEventListener("mousemove", (e) => {
 canvas.addEventListener("mousedown", (e) => {
   e.preventDefault();
   canvas.focus();
+  syncBrowserClipboard();
   input({ t: "move", d: display, ...norm(e) });
   input({ t: "down", b: e.button });
 });
@@ -521,21 +738,39 @@ canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 let wheelAccX = 0, wheelAccY = 0;
 canvas.addEventListener("wheel", (e) => {
   e.preventDefault();
-  const scale = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? 10 : 1 / 100;
+  const base = $("scroll-fast").checked ? 1 / 28 : 1 / 48;
+  const scale = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? 10 : base;
   wheelAccX += e.deltaX * scale;
   wheelAccY += e.deltaY * scale;
   const dx = Math.trunc(wheelAccX), dy = Math.trunc(wheelAccY);
   if (dx || dy) { wheelAccX -= dx; wheelAccY -= dy; input({ t: "wheel", dx, dy }); }
 }, { passive: false });
 
+function mapKeyCode(code) {
+  const mode = $("modmap").value;
+  if (mode === "cmd-ctrl") {
+    if (code === "MetaLeft") return "ControlLeft";
+    if (code === "MetaRight") return "ControlRight";
+  } else if (mode === "ctrl-cmd") {
+    if (code === "ControlLeft") return "MetaLeft";
+    if (code === "ControlRight") return "MetaRight";
+  }
+  return code;
+}
+
 function onKey(e, down) {
   if ($("session").hidden || document.activeElement !== canvas) return;
   e.preventDefault();
-  if (down) held.add(e.code); else held.delete(e.code);
-  input({ t: down ? "keydown" : "keyup", code: e.code });
+  if (down) flushPendingClipboard();
+  const code = mapKeyCode(e.code);
+  if (down) held.add(code); else held.delete(code);
+  input({ t: down ? "keydown" : "keyup", code });
 }
 document.addEventListener("keydown", (e) => onKey(e, true));
 document.addEventListener("keyup", (e) => onKey(e, false));
+window.addEventListener("focus", () => { if (!$("session").hidden) syncBrowserClipboard(); });
+document.addEventListener("copy", () => { if (!$("session").hidden) setTimeout(syncBrowserClipboard, 50); });
+document.addEventListener("cut", () => { if (!$("session").hidden) setTimeout(syncBrowserClipboard, 50); });
 
 function releaseAll() {
   for (const code of held) input({ t: "keyup", code });

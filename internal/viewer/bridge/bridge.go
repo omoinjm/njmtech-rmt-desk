@@ -7,13 +7,17 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"rmt-desk/internal/clipboard"
 	"rmt-desk/internal/config"
@@ -82,9 +86,15 @@ func Run(ctx context.Context, cfg Config, host string, wc Conn) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	var writeMu sync.Mutex
+	writeWS := func(typ websocket.MessageType, p []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return wc.Write(ctx, typ, p)
+	}
 	send := func(m Msg) error {
 		b, _ := json.Marshal(m)
-		return wc.Write(ctx, websocket.MessageText, b)
+		return writeWS(websocket.MessageText, b)
 	}
 	fail := func(err error) {
 		m := Msg{Type: "error", Error: err.Error()}
@@ -128,18 +138,50 @@ func Run(ctx context.Context, cfg Config, host string, wc Conn) {
 	}
 
 	// Clipboard sync between this machine and the host (if granted).
+	// When NewClipboard is non-nil (desktop/CLI), sync uses the local OS
+	// clipboard directly. When nil (rmt-web WASM), forward clipboard text
+	// between the host stream and browser JS via "clipboard" / "clipboard-set".
 	var clipCancel context.CancelFunc
+	var clipMu sync.Mutex
+	var clipStream net.Conn
+	var lastClipHash [32]byte
+	var hasClipHash bool
 	setClipboard := func(on bool) {
 		if clipCancel != nil {
 			clipCancel()
 			clipCancel = nil
 		}
-		if !on || cfg.NewClipboard == nil || !slices.Contains(sess.Info.Granted, "clipboard") {
+		clipMu.Lock()
+		if clipStream != nil {
+			_ = clipStream.Close()
+			clipStream = nil
+		}
+		hasClipHash = false
+		clipMu.Unlock()
+		if !on || !slices.Contains(sess.Info.Granted, "clipboard") {
 			return
 		}
-		cb, err := cfg.NewClipboard()
-		if err != nil {
-			_ = send(Msg{Type: "clipboard", Error: "local clipboard unavailable: " + err.Error()})
+		if cfg.NewClipboard != nil {
+			cb, err := cfg.NewClipboard()
+			if err != nil {
+				_ = send(Msg{Type: "clipboard", Error: "local clipboard unavailable: " + err.Error()})
+				return
+			}
+			st, err := sess.Open(proto.StreamClipboard)
+			if err != nil {
+				return
+			}
+			cctx, ccancel := context.WithCancel(ctx)
+			clipCancel = ccancel
+			go func() {
+				err := clipboard.Sync(cctx, cb, st, cfg.logf)
+				if cctx.Err() == nil {
+					var re *proto.RemoteError
+					if errors.As(err, &re) {
+						_ = send(Msg{Type: "clipboard", Error: "host clipboard unavailable: " + re.Err.Message})
+					}
+				}
+			}()
 			return
 		}
 		st, err := sess.Open(proto.StreamClipboard)
@@ -148,17 +190,40 @@ func Run(ctx context.Context, cfg Config, host string, wc Conn) {
 		}
 		cctx, ccancel := context.WithCancel(ctx)
 		clipCancel = ccancel
+		clipMu.Lock()
+		clipStream = st
+		clipMu.Unlock()
 		go func() {
-			err := clipboard.Sync(cctx, cb, st, cfg.logf)
-			if cctx.Err() == nil {
-				var re *proto.RemoteError
-				if errors.As(err, &re) {
-					_ = send(Msg{Type: "clipboard", Error: "host clipboard unavailable: " + re.Err.Message})
+			defer st.Close()
+			for {
+				var m proto.Clipboard
+				if err := proto.ReadJSON(st, proto.MsgClipboard, &m); err != nil {
+					if cctx.Err() == nil {
+						var re *proto.RemoteError
+						if errors.As(err, &re) {
+							_ = send(Msg{Type: "clipboard", Error: "host clipboard unavailable: " + re.Err.Message})
+						}
+					}
+					return
+				}
+				if len(m.Text) > proto.MaxClipboard || !utf8.ValidString(m.Text) {
+					continue
+				}
+				h := sha256.Sum256([]byte(m.Text))
+				clipMu.Lock()
+				changed := !hasClipHash || h != lastClipHash
+				if changed {
+					lastClipHash, hasClipHash = h, true
+				}
+				clipMu.Unlock()
+				if changed {
+					b, _ := json.Marshal(m)
+					_ = send(Msg{Type: "clipboard", Data: b})
 				}
 			}
 		}()
 	}
-	setClipboard(true)
+	setClipboard(cfg.NewClipboard != nil)
 	defer func() { setClipboard(false) }()
 
 	video, err := sess.Open(proto.StreamVideo)
@@ -182,11 +247,13 @@ func Run(ctx context.Context, cfg Config, host string, wc Conn) {
 				if t == proto.MsgVideoH264 {
 					tag = 1
 				}
-				if wc.Write(ctx, websocket.MessageBinary, append([]byte{tag}, b...)) != nil {
+				if writeWS(websocket.MessageBinary, append([]byte{tag}, b...)) != nil {
 					return
 				}
 			case proto.MsgVideoInfo:
 				_ = send(Msg{Type: "info", Data: b})
+			case proto.MsgVideoCursor:
+				_ = send(Msg{Type: "cursor", Data: b})
 			case proto.MsgError:
 				var e proto.Error
 				_ = json.Unmarshal(b, &e)
@@ -209,6 +276,21 @@ func Run(ctx context.Context, cfg Config, host string, wc Conn) {
 				inputOK.Store(false)
 				_ = send(Msg{Type: "view-only", Error: e.Message})
 			}
+		}()
+	}
+
+	// Optional control stream for live RTT measurement (host echoes bytes).
+	var ctrlMu sync.Mutex
+	ctrl, ctrlErr := sess.Open(proto.StreamControl)
+	if ctrlErr != nil {
+		ctrl = nil
+	} else {
+		defer func() {
+			ctrlMu.Lock()
+			if ctrl != nil {
+				ctrl.Close()
+			}
+			ctrlMu.Unlock()
 		}()
 	}
 
@@ -239,6 +321,51 @@ func Run(ctx context.Context, cfg Config, host string, wc Conn) {
 			if json.Unmarshal(m.Data, &c) == nil {
 				setClipboard(c.Enabled)
 			}
+		case "clipboard-set":
+			var c proto.Clipboard
+			if json.Unmarshal(m.Data, &c) == nil && c.Text != "" && len(c.Text) <= proto.MaxClipboard && utf8.ValidString(c.Text) {
+				h := sha256.Sum256([]byte(c.Text))
+				clipMu.Lock()
+				st := clipStream
+				changed := st != nil && (!hasClipHash || h != lastClipHash)
+				if changed {
+					lastClipHash, hasClipHash = h, true
+				}
+				clipMu.Unlock()
+				if changed {
+					if proto.WriteJSON(st, proto.MsgClipboard, c) != nil {
+						clipMu.Lock()
+						if clipStream == st {
+							clipStream = nil
+						}
+						clipMu.Unlock()
+						st.Close()
+					}
+				}
+			}
+		case "ping":
+			payload := m.Data
+			go func() {
+				ctrlMu.Lock()
+				defer ctrlMu.Unlock()
+				if ctrl == nil {
+					return
+				}
+				_ = ctrl.SetDeadline(time.Now().Add(4 * time.Second))
+				buf := [8]byte{'p', 'i', 'n', 'g'}
+				if _, err := ctrl.Write(buf[:]); err != nil {
+					ctrl.Close()
+					ctrl = nil
+					return
+				}
+				if _, err := io.ReadFull(ctrl, buf[:]); err != nil {
+					ctrl.Close()
+					ctrl = nil
+					return
+				}
+				_ = ctrl.SetDeadline(time.Time{})
+				_ = send(Msg{Type: "pong", Data: payload})
+			}()
 		}
 	}
 }

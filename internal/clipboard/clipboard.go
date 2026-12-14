@@ -28,7 +28,7 @@ type Clipboard interface {
 var ErrUnavailable = errors.New("clipboard: not available")
 
 // PollInterval is how often the local clipboard is checked for changes.
-var PollInterval = 500 * time.Millisecond
+var PollInterval = 150 * time.Millisecond
 
 // Sync runs until ctx is done or the stream fails.
 func Sync(ctx context.Context, local Clipboard, c net.Conn, logf func(string, ...any)) error {

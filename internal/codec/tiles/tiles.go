@@ -18,6 +18,7 @@ import (
 	"hash/maphash"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -27,7 +28,8 @@ const DefaultTileSize = 64
 
 type Encoder struct {
 	TileSize int
-	Quality  int // JPEG quality 1-100
+	Quality  int  // JPEG quality 1-100 (ignored when Lossless is true)
+	Lossless bool // encode dirty rects as fast lossless PNG instead of JPEG
 
 	seed   maphash.Seed
 	prev   []uint64
@@ -76,15 +78,18 @@ func (e *Encoder) Encode(img *image.RGBA) ([]byte, int, error) {
 			changed = append(changed, r)
 		}
 	}
-	n := len(changed)
-	if n == 0 {
+	if len(changed) == 0 {
 		return nil, 0, nil
 	}
+	changed = mergeRowRuns(changed)
+	n := len(changed)
 
-	// Pass 2 (expensive, parallel): JPEG-encode changed tiles.
-	jpegs := make([][]byte, n)
+	// Pass 2 (expensive, parallel): encode changed rectangles.
+	encoded := make([][]byte, n)
 	errs := make([]error, n)
-	opts := &jpeg.Options{Quality: e.Quality}
+	jpegOpts := &jpeg.Options{Quality: e.Quality}
+	pngEnc := png.Encoder{CompressionLevel: png.BestSpeed}
+	lossless := e.Lossless
 	workers := min(runtime.GOMAXPROCS(0), n)
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -99,8 +104,13 @@ func (e *Encoder) Encode(img *image.RGBA) ([]byte, int, error) {
 					return
 				}
 				buf.Reset()
-				errs[i] = jpeg.Encode(&buf, img.SubImage(changed[i]), opts)
-				jpegs[i] = bytes.Clone(buf.Bytes())
+				sub := img.SubImage(changed[i])
+				if lossless {
+					errs[i] = pngEnc.Encode(&buf, sub)
+				} else {
+					errs[i] = jpeg.Encode(&buf, sub, jpegOpts)
+				}
+				encoded[i] = bytes.Clone(buf.Bytes())
 			}
 		}()
 	}
@@ -125,11 +135,30 @@ func (e *Encoder) Encode(img *image.RGBA) ([]byte, int, error) {
 		binary.BigEndian.PutUint16(th[2:], uint16(r.Min.Y-b.Min.Y))
 		binary.BigEndian.PutUint16(th[4:], uint16(r.Dx()))
 		binary.BigEndian.PutUint16(th[6:], uint16(r.Dy()))
-		binary.BigEndian.PutUint32(th[8:], uint32(len(jpegs[i])))
+		binary.BigEndian.PutUint32(th[8:], uint32(len(encoded[i])))
 		e.buf.Write(th[:])
-		e.buf.Write(jpegs[i])
+		e.buf.Write(encoded[i])
 	}
 	return e.buf.Bytes(), n, nil
+}
+
+// mergeRowRuns combines horizontally adjacent changed tiles on the same row
+// into a single wider rectangle, cutting header and browser decode overhead.
+func mergeRowRuns(rects []image.Rectangle) []image.Rectangle {
+	if len(rects) <= 1 {
+		return rects
+	}
+	out := make([]image.Rectangle, 0, len(rects))
+	cur := rects[0]
+	for _, r := range rects[1:] {
+		if r.Min.Y == cur.Min.Y && r.Max.Y == cur.Max.Y && r.Min.X == cur.Max.X {
+			cur.Max.X = r.Max.X
+			continue
+		}
+		out = append(out, cur)
+		cur = r
+	}
+	return append(out, cur)
 }
 
 func (e *Encoder) hashRect(img *image.RGBA, r image.Rectangle) uint64 {

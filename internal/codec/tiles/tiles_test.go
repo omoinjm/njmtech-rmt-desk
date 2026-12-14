@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
 	"testing"
 )
 
@@ -22,14 +23,14 @@ func TestKeyframeThenDelta(t *testing.T) {
 	e := NewEncoder(70)
 
 	f, n, err := e.Encode(img)
-	if err != nil || n != 8 {
-		t.Fatalf("keyframe: n=%d err=%v, want 8 tiles", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("keyframe: n=%d err=%v, want 2 merged row strips", n, err)
 	}
 	w, h, tiles, err := Parse(f)
-	if err != nil || w != 200 || h != 100 || len(tiles) != 8 {
+	if err != nil || w != 200 || h != 100 || len(tiles) != 2 {
 		t.Fatalf("parse: %d %d %d %v", w, h, len(tiles), err)
 	}
-	// Edge tile has partial width; each tile must be a valid JPEG of its size.
+	// Each merged row strip must be a valid JPEG of its size.
 	for _, tl := range tiles {
 		cfg, err := jpeg.DecodeConfig(bytes.NewReader(tl.JPEG))
 		if err != nil || cfg.Width != tl.W || cfg.Height != tl.H {
@@ -55,16 +56,43 @@ func TestKeyframeThenDelta(t *testing.T) {
 
 	// Reset forces keyframe.
 	e.Reset()
-	if _, n, _ := e.Encode(img); n != 8 {
+	if _, n, _ := e.Encode(img); n != 2 {
 		t.Fatalf("after reset n=%d", n)
+	}
+}
+
+func TestLosslessCrispTiles(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 128, 64))
+	fill(img, img.Bounds(), color.RGBA{24, 24, 28, 255})
+	// Draw crisp colored subpixel-style pixels that JPEG 4:2:0 would smear.
+	want := color.RGBA{255, 40, 80, 255}
+	img.SetRGBA(10, 10, want)
+	img.SetRGBA(70, 10, color.RGBA{60, 220, 120, 255})
+
+	e := NewEncoder(70)
+	e.Lossless = true
+	f, n, err := e.Encode(img)
+	if err != nil || n != 1 {
+		t.Fatalf("crisp keyframe: n=%d err=%v", n, err)
+	}
+	_, _, tls, err := Parse(f)
+	if err != nil || len(tls) != 1 || tls[0].W != 128 || tls[0].H != 64 {
+		t.Fatalf("parse crisp: %+v err=%v", tls, err)
+	}
+	decoded, err := png.Decode(bytes.NewReader(tls[0].JPEG))
+	if err != nil {
+		t.Fatalf("png decode: %v", err)
+	}
+	if got := color.RGBAModel.Convert(decoded.At(10, 10)).(color.RGBA); got != want {
+		t.Fatalf("pixel (10,10) = %+v, want %+v", got, want)
 	}
 }
 
 func TestResolutionChangeForcesKeyframe(t *testing.T) {
 	e := NewEncoder(70)
 	e.Encode(image.NewRGBA(image.Rect(0, 0, 128, 128)))
-	if _, n, _ := e.Encode(image.NewRGBA(image.Rect(0, 0, 256, 128))); n != 8 {
-		t.Fatalf("n=%d want 8", n)
+	if _, n, _ := e.Encode(image.NewRGBA(image.Rect(0, 0, 256, 128))); n != 2 {
+		t.Fatalf("n=%d want 2", n)
 	}
 }
 

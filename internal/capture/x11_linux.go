@@ -12,15 +12,20 @@ package capture
 // uses, so capture and input agree on multi-monitor layouts.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"image"
+	"image/png"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/gen2brain/shm"
 	"github.com/jezek/xgb"
 	mshm "github.com/jezek/xgb/shm"
+	"github.com/jezek/xgb/xfixes"
 	"github.com/jezek/xgb/xinerama"
 	"github.com/jezek/xgb/xproto"
 )
@@ -48,9 +53,19 @@ type X11 struct {
 	c    *xgb.Conn
 	root xproto.Window
 
-	useShm bool
-	seg    mshm.Seg
-	data   []byte // attached segment
+	useShm   bool
+	useFixes bool
+	seg      mshm.Seg
+	data     []byte // attached segment
+
+	bounds   []image.Rectangle
+	boundsAt time.Time
+
+	seed     maphash.Seed
+	img      *image.RGBA
+	lastDisp int
+	lastHash uint64
+	hasFrame bool
 }
 
 func NewX11() (*X11, error) {
@@ -71,9 +86,27 @@ func NewX11() (*X11, error) {
 		c.Close()
 		return nil, errors.New("capture: unsupported image byte order")
 	}
-	x := &X11{c: c, root: screen.Root}
+	x := &X11{c: c, root: screen.Root, seed: maphash.MakeSeed(), lastDisp: -1}
 	x.useShm = mshm.Init(c) == nil
+	if xfixes.Init(c) == nil {
+		if _, err := xfixes.QueryVersion(c, 4, 0).Reply(); err == nil {
+			x.useFixes = true
+		}
+	}
 	return x, nil
+}
+
+func (x *X11) cachedBounds() ([]image.Rectangle, error) {
+	if x.bounds != nil && time.Since(x.boundsAt) < 2*time.Second {
+		return x.bounds, nil
+	}
+	bs, err := RootBounds(x.c)
+	if err != nil {
+		return nil, err
+	}
+	x.bounds = bs
+	x.boundsAt = time.Now()
+	return bs, nil
 }
 
 func (x *X11) Displays() []Display {
@@ -83,6 +116,8 @@ func (x *X11) Displays() []Display {
 	if err != nil {
 		return nil
 	}
+	x.bounds = bs
+	x.boundsAt = time.Now()
 	out := make([]Display, len(bs))
 	for i, b := range bs {
 		out[i] = Display{Index: i, Bounds: b, Width: b.Dx(), Height: b.Dy()}
@@ -132,7 +167,7 @@ func (x *X11) freeShm() {
 func (x *X11) Capture(display int) (*image.RGBA, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	bs, err := RootBounds(x.c)
+	bs, err := x.cachedBounds()
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +184,7 @@ func (x *X11) Capture(display int) (*image.RGBA, error) {
 			_, err := mshm.GetImage(x.c, xproto.Drawable(x.root), int16(r.Min.X), int16(r.Min.Y),
 				uint16(w), uint16(h), 0xffffffff, xproto.ImageFormatZPixmap, x.seg, 0).Reply()
 			if err != nil {
+				x.bounds = nil
 				x.freeShm()
 				x.useShm = false
 			} else {
@@ -160,6 +196,7 @@ func (x *X11) Capture(display int) (*image.RGBA, error) {
 		reply, err := xproto.GetImage(x.c, xproto.ImageFormatZPixmap, xproto.Drawable(x.root),
 			int16(r.Min.X), int16(r.Min.Y), uint16(w), uint16(h), 0xffffffff).Reply()
 		if err != nil {
+			x.bounds = nil
 			return nil, err
 		}
 		src = reply.Data
@@ -167,9 +204,68 @@ func (x *X11) Capture(display int) (*image.RGBA, error) {
 			return nil, errors.New("capture: short image")
 		}
 	}
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	bgrxToRGBA(img.Pix, src[:w*h*4])
-	return img, nil
+	raw := src[:w*h*4]
+	hsh := maphash.Bytes(x.seed, raw)
+	if x.hasFrame && x.lastDisp == display && x.img != nil && x.img.Rect.Dx() == w && x.img.Rect.Dy() == h && hsh == x.lastHash {
+		return x.img, nil
+	}
+	if x.img == nil || x.img.Rect.Dx() != w || x.img.Rect.Dy() != h {
+		x.img = image.NewRGBA(image.Rect(0, 0, w, h))
+	}
+	bgrxToRGBA(x.img.Pix, raw)
+	x.lastDisp = display
+	x.lastHash = hsh
+	x.hasFrame = true
+	return x.img, nil
+}
+
+// Cursor returns the current X11 cursor sprite when its serial differs from
+// lastSerial, or (nil, nil) if unchanged or unavailable.
+func (x *X11) Cursor(lastSerial uint32) (*CursorImage, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !x.useFixes {
+		return nil, nil
+	}
+	rep, err := xfixes.GetCursorImage(x.c).Reply()
+	if err != nil {
+		return nil, err
+	}
+	if rep.CursorSerial == lastSerial || rep.Width == 0 || rep.Height == 0 {
+		return nil, nil
+	}
+	w, h := int(rep.Width), int(rep.Height)
+	if len(rep.CursorImage) < w*h {
+		return nil, nil
+	}
+	nrgba := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i, px := range rep.CursorImage[:w*h] {
+		a := uint8(px >> 24)
+		r := uint8(px >> 16)
+		g := uint8(px >> 8)
+		b := uint8(px)
+		if a > 0 && a < 255 {
+			// XFixes cursor pixels are premultiplied; un-premultiply for NRGBA PNG.
+			ai := uint16(a)
+			r = uint8(min(255, uint16(r)*255/ai))
+			g = uint8(min(255, uint16(g)*255/ai))
+			b = uint8(min(255, uint16(b)*255/ai))
+		}
+		off := i * 4
+		nrgba.Pix[off], nrgba.Pix[off+1], nrgba.Pix[off+2], nrgba.Pix[off+3] = r, g, b, a
+	}
+	var buf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, nrgba); err != nil {
+		return nil, err
+	}
+	return &CursorImage{
+		Serial: rep.CursorSerial,
+		Width:  w,
+		Height: h,
+		XHot:   int(rep.Xhot),
+		YHot:   int(rep.Yhot),
+		PNG:    buf.Bytes(),
+	}, nil
 }
 
 // bgrxToRGBA converts 32-bit little-endian TrueColor (B,G,R,X) to RGBA.

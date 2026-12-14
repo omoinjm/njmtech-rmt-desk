@@ -89,6 +89,10 @@ func setupEnv(t *testing.T) *env {
 		Policy: authz.Policy{AllowedLogins: []string{"alice@example.com"}},
 		Gate:   autoGate(), Resolver: allowAll{}, Logf: t.Logf,
 		Handlers: map[string]host.StreamHandler{
+			proto.StreamControl: func(_ context.Context, _ authz.Identity, c net.Conn) {
+				defer c.Close()
+				io.Copy(c, c)
+			},
 			proto.StreamVideo: desk.Video, proto.StreamInput: desk.Input,
 			proto.StreamClipboard: desk.Clipboard, proto.StreamFiles: desk.FileStream,
 		},
@@ -352,6 +356,85 @@ func TestFilesAndClipboardThroughBridge(t *testing.T) {
 	res.Body.Close()
 	if !bytes.Equal(got, data) || !strings.Contains(res.Header.Get("Content-Disposition"), `filename=x.bin`) {
 		t.Fatalf("download mismatch (%d bytes, cd=%q)", len(got), res.Header.Get("Content-Disposition"))
+	}
+}
+
+func TestBridgeBrowserClipboardAndPing(t *testing.T) {
+	e := setupEnv(t)
+	e.srv.NewClipboard = nil // mimic rmt-web WASM (browser-driven clipboard)
+	c := client(t)
+	if res, err := c.Get(e.url); err != nil {
+		t.Fatal(err)
+	} else {
+		res.Body.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wc, _, err := websocket.Dial(ctx, "ws://"+e.addr+"/ws?host=rmt-box", &websocket.DialOptions{
+		HTTPClient: c, HTTPHeader: http.Header{"Origin": {"http://" + e.addr}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wc.CloseNow()
+
+	wc.Write(ctx, websocket.MessageText, []byte(`{"type":"connect","data":{}}`))
+	gotClip := make(chan string, 1)
+	gotPong := make(chan float64, 1)
+	go func() {
+		for {
+			typ, b, err := wc.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			var m struct {
+				Type string          `json:"type"`
+				Data json.RawMessage `json:"data"`
+			}
+			if json.Unmarshal(b, &m) != nil {
+				continue
+			}
+			switch m.Type {
+			case "clipboard":
+				var cb struct{ Text string }
+				if json.Unmarshal(m.Data, &cb) == nil && cb.Text != "" {
+					gotClip <- cb.Text
+				}
+			case "pong":
+				var ts float64
+				if json.Unmarshal(m.Data, &ts) == nil {
+					gotPong <- ts
+				}
+			}
+		}
+	}()
+
+	wc.Write(ctx, websocket.MessageText, []byte(`{"type":"clipboard","data":{"enabled":true}}`))
+	time.Sleep(80 * time.Millisecond)
+	wc.Write(ctx, websocket.MessageText, []byte(`{"type":"clipboard-set","data":{"text":"from browser"}}`))
+	waitFor(t, func() bool { v, _ := e.hostCB.Read(); return v == "from browser" })
+
+	e.hostCB.Write("from linux host")
+	select {
+	case txt := <-gotClip:
+		if txt != "from linux host" {
+			t.Fatalf("got clipboard %q, want %q", txt, "from linux host")
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for host clipboard message")
+	}
+
+	wc.Write(ctx, websocket.MessageText, []byte(`{"type":"ping","data":123.5}`))
+	select {
+	case ts := <-gotPong:
+		if ts != 123.5 {
+			t.Fatalf("got pong %v, want 123.5", ts)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for pong")
 	}
 }
 

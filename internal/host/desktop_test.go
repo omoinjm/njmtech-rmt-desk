@@ -19,8 +19,9 @@ import (
 )
 
 type fakeScreen struct {
-	mu  sync.Mutex
-	img *image.RGBA
+	mu     sync.Mutex
+	img    *image.RGBA
+	cursor *capture.CursorImage
 }
 
 func (f *fakeScreen) Displays() []capture.Display {
@@ -34,6 +35,15 @@ func (f *fakeScreen) Capture(int) (*image.RGBA, error) {
 	cp := *f.img
 	cp.Pix = append([]byte(nil), f.img.Pix...)
 	return &cp, nil
+}
+
+func (f *fakeScreen) Cursor(lastSerial uint32) (*capture.CursorImage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cursor == nil || f.cursor.Serial == lastSerial {
+		return nil, nil
+	}
+	return f.cursor, nil
 }
 
 type recInjector struct {
@@ -117,14 +127,58 @@ func TestVideoKeyframeThenDelta(t *testing.T) {
 		}
 		return len(tl)
 	}
-	if n := readTiles(); n != 2 {
-		t.Fatalf("keyframe tiles=%d want 2", n)
+	if n := readTiles(); n != 1 {
+		t.Fatalf("keyframe strips=%d want 1", n)
 	}
 	scr.mu.Lock()
 	scr.img.SetRGBA(100, 10, color.RGBA{255, 255, 255, 255})
 	scr.mu.Unlock()
 	if n := readTiles(); n != 1 {
 		t.Fatalf("delta tiles=%d want 1", n)
+	}
+}
+
+func TestVideoCrispAndCursor(t *testing.T) {
+	scr := &fakeScreen{
+		img: image.NewRGBA(image.Rect(0, 0, 128, 64)),
+		cursor: &capture.CursorImage{
+			Serial: 7, Width: 16, Height: 16, XHot: 2, YHot: 3, PNG: []byte{0x89, 0x50, 0x4e, 0x47},
+		},
+	}
+	sess := startDesktop(t, scr, &recInjector{})
+	st, err := sess.Open(proto.StreamVideo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteJSON(st, proto.MsgVideoReq, proto.VideoReq{
+		FPS: 60, Codecs: []string{proto.CodecCrisp, proto.CodecTiles},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var info proto.VideoInfo
+	if err := proto.ReadJSON(st, proto.MsgVideoInfo, &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.Codec != proto.CodecCrisp {
+		t.Fatalf("codec = %q, want %q", info.Codec, proto.CodecCrisp)
+	}
+	st.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var gotCursor, gotFrame bool
+	for !(gotCursor && gotFrame) {
+		typ, b, err := proto.ReadFrame(st)
+		if err != nil {
+			t.Fatalf("read frame: %v", err)
+		}
+		switch typ {
+		case proto.MsgVideoCursor:
+			gotCursor = true
+		case proto.MsgVideoFrame:
+			_, _, tl, err := tiles.Parse(b)
+			if err != nil || len(tl) != 1 || len(tl[0].JPEG) < 4 || tl[0].JPEG[0] != 0x89 {
+				t.Fatalf("expected PNG crisp tile, got err=%v tiles=%d", err, len(tl))
+			}
+			gotFrame = true
+		}
 	}
 }
 

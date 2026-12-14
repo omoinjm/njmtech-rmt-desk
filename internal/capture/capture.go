@@ -21,6 +21,22 @@ type Capturer interface {
 	Capture(display int) (*image.RGBA, error)
 }
 
+// CursorImage is a PNG-encoded pointer sprite with its hotspot.
+type CursorImage struct {
+	Serial uint32
+	Width  int
+	Height int
+	XHot   int
+	YHot   int
+	PNG    []byte
+}
+
+// CursorCapturer is optionally implemented by capturers that can report the
+// host pointer sprite independently of screen pixels.
+type CursorCapturer interface {
+	Cursor(lastSerial uint32) (*CursorImage, error)
+}
+
 var ErrNoDisplay = errors.New("capture: no such display")
 
 // New returns the best capturer for this platform.

@@ -8,7 +8,6 @@ import (
 	"image"
 	"log"
 	"net"
-	"slices"
 	"sync"
 	"time"
 
@@ -36,6 +35,28 @@ type Desktop struct {
 
 	// Only one session may drive input at a time.
 	inputMu sync.Mutex
+
+	wakeMu sync.Mutex
+	wakeCh chan struct{}
+}
+
+func (d *Desktop) setWake(ch chan struct{}) {
+	d.wakeMu.Lock()
+	d.wakeCh = ch
+	d.wakeMu.Unlock()
+}
+
+func (d *Desktop) wakeVideo() {
+	d.wakeMu.Lock()
+	ch := d.wakeCh
+	d.wakeMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 func (d *Desktop) logf(f string, a ...any) {
@@ -73,6 +94,8 @@ func h264Bitrate(quality, w, h int) int {
 	switch {
 	case quality <= 40:
 		base = 1_500_000
+	case quality > 85:
+		base = 14_000_000
 	case quality > 70:
 		base = 8_000_000
 	}
@@ -129,29 +152,44 @@ func (d *Desktop) Video(ctx context.Context, id authz.Identity, c net.Conn) {
 	}()
 	codec := proto.CodecTiles
 	forceKey := true
+	var lastCursor uint32
+	pickCodec := func(reqCodecs []string) string {
+		for _, c := range reqCodecs {
+			switch c {
+			case proto.CodecCrisp:
+				return proto.CodecCrisp
+			case proto.CodecTiles:
+				return proto.CodecTiles
+			case proto.CodecH264:
+				if d.NewH264 == nil {
+					continue
+				}
+				if h264 == nil {
+					var err error
+					if h264, err = d.NewH264(); err != nil {
+						d.logf("h264 unavailable, using tiles: %v", err)
+						h264 = nil
+						continue
+					}
+				}
+				return proto.CodecH264
+			}
+		}
+		return proto.CodecTiles
+	}
 	apply := func(r proto.VideoReq) error {
 		disps := displayInfo(d.Capturer)
 		if r.Display < 0 || r.Display >= len(disps) {
 			r.Display = 0
 		}
 		req = r
-		req.FPS = clamp(r.FPS, 1, 30, 15)
+		req.FPS = clamp(r.FPS, 1, 60, 15)
 		enc.Quality = clamp(r.Quality, 10, 95, 70)
+		codec = pickCodec(r.Codecs)
+		enc.Lossless = codec == proto.CodecCrisp
 		enc.Reset()
 		forceKey = true
-		codec = proto.CodecTiles
-		if slices.Contains(r.Codecs, proto.CodecH264) && d.NewH264 != nil {
-			if h264 == nil {
-				var err error
-				if h264, err = d.NewH264(); err != nil {
-					d.logf("h264 unavailable, using JPEG tiles: %v", err)
-					h264 = nil
-				}
-			}
-			if h264 != nil {
-				codec = proto.CodecH264
-			}
-		}
+		lastCursor = 0
 		return writeJSON(proto.MsgVideoInfo, proto.VideoInfo{Displays: disps, Current: req.Display, Codec: codec})
 	}
 	if err := apply(req); err != nil {
@@ -159,10 +197,18 @@ func (d *Desktop) Video(ctx context.Context, id authz.Identity, c net.Conn) {
 	}
 	d.logf("video start: %s display=%d fps=%d q=%d codec=%s", id.NodeName, req.Display, req.FPS, enc.Quality, codec)
 
+	wake := make(chan struct{}, 1)
+	d.setWake(wake)
+	defer d.setWake(nil)
+
+	cc, hasCursor := d.Capturer.(capture.CursorCapturer)
 	seed := maphash.MakeSeed()
 	var lastHash uint64
-	var lastChange time.Time
-	tick := time.NewTicker(time.Second / time.Duration(req.FPS))
+	lastChange := time.Now()
+	var lastCapture time.Time
+	activeInterval := time.Second / time.Duration(req.FPS)
+	idleMode := false
+	tick := time.NewTicker(activeInterval)
 	defer tick.Stop()
 	for {
 		select {
@@ -172,9 +218,31 @@ func (d *Desktop) Video(ctx context.Context, id authz.Identity, c net.Conn) {
 			if err := apply(r); err != nil {
 				return
 			}
-			tick.Reset(time.Second / time.Duration(req.FPS))
+			activeInterval = time.Second / time.Duration(req.FPS)
+			idleMode = false
+			tick.Reset(activeInterval)
 			continue
+		case <-wake:
+			if idleMode {
+				idleMode = false
+				tick.Reset(activeInterval)
+			}
+			if !lastCapture.IsZero() && time.Since(lastCapture) < 8*time.Millisecond {
+				continue
+			}
 		case <-tick.C:
+		}
+		lastCapture = time.Now()
+		if hasCursor {
+			if cur, err := cc.Cursor(lastCursor); err == nil && cur != nil {
+				lastCursor = cur.Serial
+				if err := writeJSON(proto.MsgVideoCursor, proto.CursorShape{
+					Serial: cur.Serial, Width: cur.Width, Height: cur.Height,
+					XHot: cur.XHot, YHot: cur.YHot, PNG: cur.PNG,
+				}); err != nil {
+					return
+				}
+			}
 		}
 		img, err := d.Capturer.Capture(req.Display)
 		if err != nil {
@@ -182,14 +250,23 @@ func (d *Desktop) Video(ctx context.Context, id authz.Identity, c net.Conn) {
 			_ = writeJSON(proto.MsgError, proto.Error{Message: "capture failed: " + err.Error()})
 			return
 		}
-		if codec == proto.CodecTiles {
+		if codec != proto.CodecH264 {
 			frame, n, err := enc.Encode(img)
 			if err != nil {
 				d.logf("encode: %v", err)
 				return
 			}
 			if n == 0 {
+				if req.FPS > 15 && !idleMode && time.Since(lastChange) > time.Second {
+					idleMode = true
+					tick.Reset(100 * time.Millisecond)
+				}
 				continue
+			}
+			lastChange = time.Now()
+			if idleMode {
+				idleMode = false
+				tick.Reset(activeInterval)
 			}
 			if err := write(proto.MsgVideoFrame, frame); err != nil {
 				return
@@ -203,7 +280,15 @@ func (d *Desktop) Video(ctx context.Context, id authz.Identity, c net.Conn) {
 		now := time.Now()
 		if hsh != lastHash {
 			lastHash, lastChange = hsh, now
+			if idleMode {
+				idleMode = false
+				tick.Reset(activeInterval)
+			}
 		} else if !forceKey && now.Sub(lastChange) > time.Second {
+			if req.FPS > 15 && !idleMode {
+				idleMode = true
+				tick.Reset(100 * time.Millisecond)
+			}
 			continue
 		}
 		b := img.Bounds()
@@ -212,6 +297,7 @@ func (d *Desktop) Video(ctx context.Context, id authz.Identity, c net.Conn) {
 			d.logf("h264 encode: %v; falling back to JPEG tiles", err)
 			h264.Close()
 			h264, codec = nil, proto.CodecTiles
+			enc.Lossless = false
 			enc.Reset()
 			_ = writeJSON(proto.MsgVideoInfo, proto.VideoInfo{Displays: displayInfo(d.Capturer), Current: req.Display, Codec: codec})
 			continue
@@ -266,6 +352,8 @@ func (d *Desktop) Input(ctx context.Context, id authz.Identity, c net.Conn) {
 				continue // e.g. media keys we don't map; ignore quietly
 			}
 			d.logf("input: %v", err)
+		} else {
+			d.wakeVideo()
 		}
 	}
 }

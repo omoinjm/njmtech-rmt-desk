@@ -32,6 +32,7 @@ const (
 	MsgVideoFrame MsgType = 12 // host -> viewer (video stream): binary tiles frame
 	MsgInput      MsgType = 13 // viewer -> host (input stream): input.Event JSON
 	MsgVideoH264  MsgType = 14 // host -> viewer (video stream): u8 flags (1=key) | u16 w | u16 h | Annex B
+	MsgVideoCursor MsgType = 15 // host -> viewer (video stream): CursorShape JSON
 
 	MsgClipboard MsgType = 30 // both ways (clipboard stream): Clipboard
 
@@ -158,15 +159,26 @@ type StreamOpen struct {
 // same stream switches display / quality and forces a keyframe.
 type VideoReq struct {
 	Display int      `json:"display"`
-	FPS     int      `json:"fps"`     // 1-30
+	FPS     int      `json:"fps"`     // 1-60
 	Quality int      `json:"quality"` // 10-95 (JPEG quality / H.264 bitrate tier)
-	Codecs  []string `json:"codecs"`  // viewer-supported, preferred first: "h264", "tiles"
+	Codecs  []string `json:"codecs"`  // viewer-supported, preferred first: "crisp", "h264", "tiles"
 }
 
 const (
 	CodecTiles = "tiles"
+	CodecCrisp = "crisp" // lossless PNG dirty rectangles (optimal for text/code)
 	CodecH264  = "h264"
 )
+
+// CursorShape describes the remote pointer sprite (PNG + hotspot).
+type CursorShape struct {
+	Serial uint32 `json:"serial"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	XHot   int    `json:"xhot"`
+	YHot   int    `json:"yhot"`
+	PNG    []byte `json:"png"`
+}
 
 // VideoInfo is sent by the host whenever the display set or selection changes.
 type VideoInfo struct {

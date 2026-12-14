@@ -30,6 +30,7 @@
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4-6"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M7 16h10"/></symbol>
   <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
 </svg>
 
@@ -93,16 +94,38 @@
     <span id="status" class="muted small"></span>
     <span class="spacer"></span>
     <label class="sel" title="Display"><svg><use href="#i-monitor"/></svg><select id="display"></select></label>
+    <label class="sel" title="Video codec"><select id="codec">
+      <option value="crisp" selected>Crisp (Code)</option><option value="auto">Auto (H.264)</option><option value="tiles">JPEG</option>
+    </select></label>
     <label class="sel" title="Picture quality"><select id="quality">
-      <option value="40">Fast</option><option value="70" selected>Balanced</option><option value="90">Sharp</option>
+      <option value="40">Fast</option><option value="70">Balanced</option><option value="90" selected>Sharp</option>
     </select></label>
     <label class="sel" title="Frames per second"><select id="fps">
-      <option value="5">5 fps</option><option value="10">10 fps</option><option value="15" selected>15 fps</option><option value="30">30 fps</option>
+      <option value="5">5 fps</option><option value="10">10 fps</option><option value="15">15 fps</option><option value="30" selected>30 fps</option><option value="60">60 fps</option>
     </select></label>
-    <label class="sel" title="Video codec"><select id="codec">
-      <option value="auto" selected>Auto</option><option value="tiles">JPEG</option>
+    <label class="sel" title="Display scaling"><select id="scale">
+      <option value="fit" selected>Fit</option><option value="hidpi">1:1 HiDPI</option><option value="raw">1:1 Raw</option>
     </select></label>
-    <button id="fit" class="icon on" type="button" title="Fit to window"><svg><use href="#i-fit"/></svg></button>
+    <label class="sel" title="Modifier key mapping"><select id="modmap">
+      <option value="native" selected>Keys: Native</option><option value="cmd-ctrl">Cmd → Ctrl</option><option value="ctrl-cmd">Ctrl → Cmd</option>
+    </select></label>
+    <div id="keys-wrap" class="menu-wrap">
+      <button id="keys-btn" class="icon" type="button" title="Shortcuts &amp; coding options"><svg><use href="#i-keyboard"/></svg></button>
+      <div id="keys-menu" class="menu" hidden>
+        <div class="menu-head">Send shortcut</div>
+        <button type="button" data-combo="ControlLeft+KeyW">Ctrl+W <span class="muted">Close tab</span></button>
+        <button type="button" data-combo="ControlLeft+KeyT">Ctrl+T <span class="muted">New tab</span></button>
+        <button type="button" data-combo="ControlLeft+ShiftLeft+KeyT">Ctrl+Shift+T</button>
+        <button type="button" data-combo="ControlLeft+KeyL">Ctrl+L <span class="muted">Focus</span></button>
+        <button type="button" data-combo="AltLeft+Tab">Alt+Tab</button>
+        <button type="button" data-combo="MetaLeft">Super / Cmd</button>
+        <button type="button" data-combo="ControlLeft+AltLeft+Delete">Ctrl+Alt+Del</button>
+        <hr>
+        <button type="button" id="clip-push">Send clipboard text…</button>
+        <label class="menu-check"><input id="autohide-bar" type="checkbox" checked> Auto-hide bar in fullscreen</label>
+        <label class="menu-check"><input id="scroll-fast" type="checkbox"> Faster scroll wheel</label>
+      </div>
+    </div>
     <button id="clip" class="icon on" type="button" title="Clipboard sync"><svg><use href="#i-clipboard"/></svg></button>
     <button id="files-btn" class="icon" type="button" title="Files"><svg><use href="#i-folder"/></svg></button>
     <button id="stats-btn" class="icon" type="button" title="Connection stats"><svg><use href="#i-gauge"/></svg></button>
@@ -133,6 +156,15 @@
       <ul id="file-list" class="list"></ul>
     </aside>
   </div>
+  <form id="clip-modal" class="modal" hidden>
+    <h2><svg><use href="#i-clipboard"/></svg> Send to remote clipboard</h2>
+    <p class="muted small">Paste or type text below to send it to the remote host clipboard.</p>
+    <textarea id="clip-text" rows="5" placeholder="Paste text here…"></textarea>
+    <div class="row">
+      <button type="submit" class="primary">Send</button>
+      <button type="button" id="clip-cancel">Cancel</button>
+    </div>
+  </form>
   <form id="auth" class="modal" hidden>
     <h2><svg><use href="#i-shield"/></svg> Unattended access</h2>
     <p id="auth-msg" class="muted"></p>
