@@ -23,6 +23,17 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Tag to use for the GitHub release
+        required: true
+        type: string
+      create_tag:
+        description: Create the release tag at the workflow commit
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -37,6 +48,8 @@ env:
   # Not published with digests: pinned to the hash of the v1.3.2 asset.
   CODESIGNTOOL_VERSION: v1.3.2
   CODESIGNTOOL_SHA256: f14b1e1ef14bfa1fd00279c363aab0debbf5dcfba0e4bcdce5d22bb771de0e3a
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+  CREATE_RELEASE_TAG: ${{ inputs.create_tag || false }}
 
 jobs:
   # ---------- command-line tools (rmtd, rmt) ----------
@@ -78,7 +91,7 @@ jobs:
           mkdir -p dist/bin
           ext=""; [ "$GOOS" = windows ] && ext=".exe"
           for cmd in rmtd rmt; do
-            go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+            go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_TAG}" \
               -o "dist/bin/${cmd}${ext}" "./cmd/${cmd}"
           done
           if [ "$GOOS" = darwin ]; then packaging/macos/check-compat.sh dist/bin/rmtd dist/bin/rmt; fi
@@ -180,14 +193,14 @@ jobs:
       - name: Build rmtd + app + installer
         working-directory: cmd/rmt-desk
         run: |
-          ver="${GITHUB_REF_NAME#v}"
+          ver="${RELEASE_TAG#v}"
           ver="${ver%%-*}" # NSIS needs a numeric x.y.z
           sed -i "s/\"productVersion\": \"[^\"]*\"/\"productVersion\": \"${ver}\"/" wails.json
           mkdir -p build/bin
           GOOS=windows GOARCH=${{ matrix.arch }} CGO_ENABLED=0 go build -trimpath \
-            -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o build/bin/rmtd.exe ../rmtd
+            -ldflags "-s -w -X main.version=${RELEASE_TAG}" -o build/bin/rmtd.exe ../rmtd
           wails build -platform windows/${{ matrix.arch }} -nsis -skipbindings -trimpath \
-            -ldflags "-X main.version=${GITHUB_REF_NAME}"
+            -ldflags "-X main.version=${RELEASE_TAG}"
       - name: Set up eSigner (CodeSignTool, pinned)
         if: env.HAS_ESIGNER == 'true'
         uses: actions/setup-java@v4
@@ -250,13 +263,13 @@ jobs:
         working-directory: cmd/rmt-desk
         run: |
           go install github.com/wailsapp/wails/v2/cmd/wails@${WAILS_VERSION}
-          ver="${GITHUB_REF_NAME#v}"
+          ver="${RELEASE_TAG#v}"
           sed -i '' "s/\"productVersion\": \"[^\"]*\"/\"productVersion\": \"${ver%%-*}\"/" wails.json
-          wails build -platform darwin/universal -skipbindings -trimpath -ldflags "-X main.version=${GITHUB_REF_NAME}"
+          wails build -platform darwin/universal -skipbindings -trimpath -ldflags "-X main.version=${RELEASE_TAG}"
           for a in arm64 amd64; do
             cc="clang"; [ $a = amd64 ] && cc="clang -arch x86_64"
             GOOS=darwin GOARCH=$a CGO_ENABLED=1 CC="$cc" go build -trimpath \
-              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" -o "$RUNNER_TEMP/rmtd-$a" ../rmtd
+              -ldflags "-s -w -X main.version=${RELEASE_TAG}" -o "$RUNNER_TEMP/rmtd-$a" ../rmtd
           done
           lipo -create -output build/bin/rmt-desk.app/Contents/MacOS/rmtd "$RUNNER_TEMP/rmtd-arm64" "$RUNNER_TEMP/rmtd-amd64"
           ../../packaging/macos/check-compat.sh build/bin/rmt-desk.app/Contents/MacOS/*
@@ -342,15 +355,15 @@ jobs:
         run: |
           cd cmd/rmt-desk
           wails build -platform linux/${{ matrix.arch }} -tags webkit2_41 -skipbindings -trimpath \
-            -ldflags "-X main.version=${GITHUB_REF_NAME}"
+            -ldflags "-X main.version=${RELEASE_TAG}"
           cd ../..
-          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_TAG}" \
             -o cmd/rmt-desk/build/bin/rmtd ./cmd/rmtd
       - name: .deb and .rpm
         run: |
           mkdir -p dist/pkg
           cp cmd/rmt-desk/build/bin/rmt-desk cmd/rmt-desk/build/bin/rmtd dist/pkg/
-          ver="${GITHUB_REF_NAME#v}"
+          ver="${RELEASE_TAG#v}"
           for p in deb rpm; do
             VERSION="$ver" ARCH=${{ matrix.arch }} \
               nfpm package -f packaging/linux/nfpm.yaml -p $p -t "dist/rmt-desk_linux_${{ matrix.arch }}.$p"
@@ -407,6 +420,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease";; esac  # v1.2.3-rc1
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $pre \
-            --title "$GITHUB_REF_NAME" --generate-notes dist/*
+          args=(--repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes dist/*)
+          case "$RELEASE_TAG" in *-*) args+=(--prerelease);; esac  # v1.2.3-rc1
+          if [ "$CREATE_RELEASE_TAG" = true ]; then
+            args+=(--target "$GITHUB_SHA")
+          else
+            args+=(--verify-tag)
+          fi
+          gh release create "$RELEASE_TAG" "${args[@]}"

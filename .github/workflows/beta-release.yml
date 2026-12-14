@@ -1,0 +1,19 @@
+name: beta release
+
+on:
+  push:
+    branches: [development]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    uses: ./.github/workflows/release.yml
+    with:
+      release_tag: v0.0.0-beta.${{ github.run_number }}
+      create_tag: true
+    secrets: inherit
