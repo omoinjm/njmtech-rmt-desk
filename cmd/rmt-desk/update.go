@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,67 +17,115 @@ const updateRepo = "omoinjm/njmtech-rmt-desk"
 
 // UpdateInfo is the result of checking GitHub for a newer release.
 type UpdateInfo struct {
-	Current   string `json:"current"`   // this build's version ("dev" for local builds)
-	Latest    string `json:"latest"`    // newest published release tag
-	Available bool   `json:"available"` // Latest is newer than Current
-	URL       string `json:"url"`       // where to download it
-	Notes     string `json:"notes,omitempty"`
+	Current      string `json:"current"`   // this build's version ("dev" for local builds)
+	Latest       string `json:"latest"`    // newest published release tag
+	Available    bool   `json:"available"` // Latest is newer than Current
+	URL          string `json:"url"`       // where to download it
+	Notes        string `json:"notes,omitempty"`
+	Installed    bool   `json:"installed,omitempty"`    // installer was started
+	InstallError string `json:"installError,omitempty"` // automatic install failed
 }
 
-// CheckUpdate asks GitHub for the latest release and reports whether it is
-// newer than this build. It never downloads or installs anything; the UI sends
-// the user to the download page with OpenURL.
+var updateAttempt struct {
+	sync.Mutex
+	tag string
+}
+
+// CheckUpdate asks GitHub for the latest stable release and automatically
+// starts its verified installer when this build is older.
 func (a *App) CheckUpdate() (UpdateInfo, error) {
-	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Minute)
 	defer cancel()
-	tag, notes, err := latestRelease(ctx)
+	release, err := latestRelease(ctx)
 	if err != nil {
 		return UpdateInfo{}, err
 	}
-	return UpdateInfo{
+	info := UpdateInfo{
 		Current:   version,
-		Latest:    tag,
-		Available: updateAvailable(version, tag),
-		URL:       downloadURL(tag),
-		Notes:     notes,
-	}, nil
+		Latest:    release.TagName,
+		Available: updateAvailable(version, release.TagName),
+		URL:       downloadURL(release.TagName),
+		Notes:     strings.TrimSpace(release.Body),
+	}
+	if !info.Available || !claimUpdate(release.TagName) {
+		return info, nil
+	}
+	if err := installRelease(ctx, release); err != nil {
+		releaseUpdateClaim(release.TagName)
+		info.InstallError = err.Error()
+	} else {
+		info.Installed = true
+	}
+	return info, nil
 }
 
-func latestRelease(ctx context.Context) (tag, notes string, err error) {
+func claimUpdate(tag string) bool {
+	updateAttempt.Lock()
+	defer updateAttempt.Unlock()
+	if updateAttempt.tag == tag {
+		return false
+	}
+	updateAttempt.tag = tag
+	return true
+}
+
+func releaseUpdateClaim(tag string) {
+	updateAttempt.Lock()
+	defer updateAttempt.Unlock()
+	if updateAttempt.tag == tag {
+		updateAttempt.tag = ""
+	}
+}
+
+func latestRelease(ctx context.Context) (releaseInfo, error) {
 	url := "https://api.github.com/repos/" + updateRepo + "/releases?per_page=100"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", "", err
+		return releaseInfo{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "rmt-desk") // generic: never leak user details
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", "", err
+		return releaseInfo{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("GitHub returned %s", resp.Status)
+		return releaseInfo{}, fmt.Errorf("GitHub returned %s", resp.Status)
 	}
 	var releases []releaseInfo
 	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return "", "", err
+		return releaseInfo{}, err
 	}
-	r, ok := newestRelease(releases)
+	r, ok := newestStableRelease(releases)
 	if !ok {
-		return "", "", fmt.Errorf("no releases published yet")
+		return releaseInfo{}, fmt.Errorf("no stable releases published yet")
 	}
-	if r.TagName == "" {
-		return "", "", fmt.Errorf("release has no tag")
-	}
-	return r.TagName, strings.TrimSpace(r.Body), nil
+	return r, nil
 }
 
 type releaseInfo struct {
-	TagName string `json:"tag_name"`
-	Body    string `json:"body"`
-	Draft   bool   `json:"draft"`
+	TagName    string         `json:"tag_name"`
+	Body       string         `json:"body"`
+	Draft      bool           `json:"draft"`
+	Prerelease bool           `json:"prerelease"`
+	Assets     []releaseAsset `json:"assets"`
+}
+
+type releaseAsset struct {
+	Name        string `json:"name"`
+	DownloadURL string `json:"browser_download_url"`
+}
+
+func newestStableRelease(releases []releaseInfo) (releaseInfo, bool) {
+	stable := make([]releaseInfo, 0, len(releases))
+	for _, release := range releases {
+		if !release.Prerelease {
+			stable = append(stable, release)
+		}
+	}
+	return newestRelease(stable)
 }
 
 func newestRelease(releases []releaseInfo) (releaseInfo, bool) {
@@ -103,7 +152,7 @@ func downloadURL(tag string) string {
 	case "darwin":
 		return base + "/rmt-desk_macos_universal.dmg"
 	default:
-		return "https://github.com/" + updateRepo + "/releases/tag/" + tag // Linux: let the user pick .deb / .rpm / .AppImage
+		return "https://github.com/" + updateRepo + "/releases/tag/" + tag
 	}
 }
 

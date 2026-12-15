@@ -67,6 +67,7 @@ export function enterHome() {
 // ---------- updates (app only) ----------
 let updatesInit = false;
 let updateURL = null;
+let updateTimer = null;
 function initUpdates() {
   if (updatesInit) return;
   updatesInit = true;
@@ -75,6 +76,8 @@ function initUpdates() {
   $("update-check").onclick = () => checkUpdate(false);
   $("update-get").onclick = () => { if (updateURL) api.openURL(updateURL).catch(() => {}); };
   checkUpdate(true); // quiet check when the window opens
+  clearInterval(updateTimer);
+  updateTimer = setInterval(() => checkUpdate(true), 24 * 60 * 60 * 1000);
 }
 async function checkUpdate(quiet) {
   const btn = $("update-check"), get = $("update-get"), msg = $("update-msg");
@@ -83,11 +86,19 @@ async function checkUpdate(quiet) {
   try {
     const u = await api.checkUpdate();
     updateURL = u.url;
+    const notes = $("update-notes");
+    const notesBody = $("update-notes-body");
+    notes.hidden = !u.notes;
+    notesBody.textContent = u.notes || "";
     if (u.available) {
-      get.textContent = `Download ${u.latest}`;
-      get.hidden = false;
-      btn.hidden = true;
-      msg.textContent = `Update available — you have ${u.current}.`;
+      get.textContent = u.installed ? `Restart to finish ${u.latest}` : `Download ${u.latest}`;
+      get.hidden = u.installed;
+      btn.hidden = u.installed;
+      msg.textContent = u.installed
+        ? `Update installed. Restart rmt-desk to finish.`
+        : u.installError
+          ? `Update available — automatic install failed.`
+          : `Update available — you have ${u.current}.`;
     } else {
       get.hidden = true;
       btn.hidden = false;

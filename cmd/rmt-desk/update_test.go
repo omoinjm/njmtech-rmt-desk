@@ -42,3 +42,16 @@ func TestNewestRelease(t *testing.T) {
 		t.Fatalf("newestRelease tag = %q, want v1.1.0-beta.10", got.TagName)
 	}
 }
+
+func TestNewestStableRelease(t *testing.T) {
+	got, ok := newestStableRelease([]releaseInfo{
+		{TagName: "v1.1.0", Prerelease: true},
+		{TagName: "v1.0.0"},
+	})
+	if !ok {
+		t.Fatal("newestStableRelease returned no release")
+	}
+	if got.TagName != "v1.0.0" {
+		t.Fatalf("newestStableRelease tag = %q, want v1.0.0", got.TagName)
+	}
+}
