@@ -65,30 +65,6 @@ ShowInstDetails show
 
 Var ServiceWasRunning
 
-# The app lives in the tray (HideWindowOnClose), so a polite taskkill only
-# hides its window and the exe stays locked. Force-kill every copy (other
-# signed-in users' included), then wait until the exe can be opened for
-# writing, so the file copy below doesn't fail with "Error opening file".
-!macro StopApp
-  nsExec::Exec 'taskkill.exe /F /T /IM ${PRODUCT_EXECUTABLE}'
-  ${If} ${FileExists} "$INSTDIR\${PRODUCT_EXECUTABLE}"
-    StrCpy $R9 0
-    ${Do}
-      ClearErrors
-      FileOpen $R8 "$INSTDIR\${PRODUCT_EXECUTABLE}" a
-      ${IfNot} ${Errors}
-        FileClose $R8
-        ${Break}
-      ${EndIf}
-      IntOp $R9 $R9 + 1
-      ${If} $R9 >= 20
-        ${Break}
-      ${EndIf}
-      Sleep 250
-    ${Loop}
-  ${EndIf}
-!macroend
-
 Function .onInit
   !insertmacro wails.checkArchitecture
 FunctionEnd
@@ -116,7 +92,8 @@ Section
       Sleep 1500
     ${EndIf}
   ${EndIf}
-  !insertmacro StopApp
+  nsExec::Exec 'taskkill.exe /IM ${PRODUCT_EXECUTABLE}'
+  Sleep 500
 
   SetOutPath $INSTDIR
   !insertmacro wails.files
@@ -135,7 +112,7 @@ SectionEnd
 Section "uninstall"
   !insertmacro wails.setShellContext
 
-  !insertmacro StopApp
+  nsExec::Exec 'taskkill.exe /IM ${PRODUCT_EXECUTABLE}'
   ${If} ${FileExists} "$INSTDIR\rmtd.exe"
     DetailPrint "Removing the rmt-desk host service"
     nsExec::ExecToLog '"$INSTDIR\rmtd.exe" stop'
