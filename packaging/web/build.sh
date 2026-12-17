@@ -10,7 +10,7 @@ rm -rf "$out" && mkdir -p "$out"
 
 GOOS=js GOARCH=wasm go build -trimpath -ldflags "-s -w ${LDFLAGS:-}" -o "$out/rmt-web.wasm" ./cmd/rmt-web
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" packaging/web/boot.js "$out/"
-cp "$static"/*.js "$static"/*.css "$out/"
+cp "$static"/*.js "$static"/*.css "$static"/*.svg "$out/"
 
 # Static hosts (GitHub Pages' CDN + the browser cache) serve these files
 # aggressively, so without cache-busting a stale rmt-web.wasm can keep loading

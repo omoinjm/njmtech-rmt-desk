@@ -200,7 +200,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) asset(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("file")
-	ct := map[string]string{".js": "text/javascript", ".css": "text/css"}[path.Ext(name)]
+	ct := map[string]string{
+		".css": "text/css",
+		".js":  "text/javascript",
+		".svg": "image/svg+xml",
+	}[path.Ext(name)]
 	b, err := static.ReadFile("static/" + name)
 	if ct == "" || err != nil {
 		http.NotFound(w, r)
